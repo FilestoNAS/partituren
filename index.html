@@ -160,21 +160,44 @@
       if (!d.objectStoreNames.contains('scores')) d.createObjectStore('scores', { keyPath: 'id', autoIncrement: true });
       if (!d.objectStoreNames.contains('files')) d.createObjectStore('files', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('setlists')) d.createObjectStore('setlists', { keyPath: 'id', autoIncrement: true });
-      if (e.oldVersion === 1) {
-        // Version 1 (test page) kept the PDF inside the score record. Move it to 'files'.
-        var files = tx.objectStore('files');
-        tx.objectStore('scores').openCursor().onsuccess = function (ev) {
-          var c = ev.target.result;
-          if (!c) return;
-          var v = c.value;
-          if (v.data) { files.put({ id: v.id, data: v.data }); }
-          c.update({ id: v.id, title: v.name || 'Zonder titel', composer: '', tags: [], size: v.size || 0, added: v.added || Date.now(), file: v.name ? v.name + '.pdf' : '' });
-          c['continue']();
-        };
-      }
+      // Version 1 (test page) kept the PDF inside the score record. That data is moved
+      // later, one score per transaction (see migrateV1), so a large library cannot
+      // abort the upgrade.
     };
     req.onsuccess = function (e) { db = e.target.result; cb(null); };
     req.onerror = function () { cb(req.error || new Error('Kan opslag niet openen')); };
+    req.onblocked = function () { $('status').textContent = 'Sluit de andere tabbladen met deze app en herlaad de pagina.'; };
+  }
+
+  // Move PDFs of old (version 1) records into the 'files' store, one at a time.
+  function migrateV1(cb) {
+    var ids = [];
+    os('scores').openCursor().onsuccess = function (e) {
+      var c = e.target.result;
+      if (c) { if (c.value.data) ids.push(c.value.id); c['continue'](); return; }
+      if (!ids.length) { cb(); return; }
+      $('status').textContent = 'Bibliotheek bijwerken…';
+      (function next() {
+        if (!ids.length) { $('status').textContent = ''; cb(); return; }
+        var id = ids.shift();
+        var tx = db.transaction(['scores', 'files'], 'readwrite');
+        var r = tx.objectStore('scores').get(id);
+        r.onsuccess = function () {
+          var v = r.result;
+          if (!v || !v.data) return;
+          tx.objectStore('files').put({ id: v.id, data: v.data });
+          tx.objectStore('scores').put(normalize(v));
+        };
+        // On failure the record keeps its data; getFile() still finds it there.
+        tx.oncomplete = next; tx.onabort = next;
+      })();
+    };
+  }
+  function normalize(v) {
+    return {
+      id: v.id, title: v.title || v.name || 'Zonder titel', composer: v.composer || '', tags: v.tags || [],
+      size: v.size || 0, added: v.added || Date.now(), file: v.file || (v.name ? v.name + '.pdf' : '')
+    };
   }
   function os(name, mode) { return db.transaction(name, mode || 'readonly').objectStore(name); }
   function getAll(name, cb) {
@@ -186,7 +209,7 @@
   }
   function loadAll(cb) {
     getAll('scores', function (s) {
-      scores = s.map(function (x) { if (!x.tags) x.tags = []; if (!x.composer) x.composer = ''; return x; });
+      scores = s.map(normalize);
       getAll('setlists', function (l) { setlists = l; cb(); });
     });
   }
@@ -232,7 +255,12 @@
   }
   function getFile(id, cb) {
     var r = os('files').get(id);
-    r.onsuccess = function () { cb(r.result ? r.result.data : null); };
+    r.onsuccess = function () {
+      if (r.result) { cb(r.result.data); return; }
+      var r2 = os('scores').get(id); // not yet migrated
+      r2.onsuccess = function () { cb(r2.result && r2.result.data ? r2.result.data : null); };
+      r2.onerror = function () { cb(null); };
+    };
     r.onerror = function () { cb(null); };
   }
 
@@ -644,7 +672,7 @@
   runChecks();
   openDb(function (err) {
     if (err) { $('status').textContent = 'Opslag werkt niet: ' + err.message; return; }
-    loadAll(function () { go('lib'); });
+    migrateV1(function () { loadAll(function () { go('lib'); }); });
   });
 })();
 </script>
