@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="nl" manifest="offline.appcache">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Partituren">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Partituren test</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body { font-family: -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; background: #f4f1ea; color: #222; }
+  header { background: #2b2b2b; color: #fff; padding: 14px 16px; }
+  header h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  main { padding: 16px; max-width: 760px; margin: 0 auto; }
+  .btn { display: inline-block; background: #8a2c2c; color: #fff; border: 0; border-radius: 6px; padding: 12px 18px; font-size: 17px; cursor: pointer; position: relative; overflow: hidden; }
+  .btn input { position: absolute; left: 0; top: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+  .btn.grey { background: #666; }
+  ul { list-style: none; padding: 0; margin: 16px 0; background: #fff; border-radius: 6px; }
+  li { padding: 14px 16px; border-bottom: 1px solid #e5e0d5; display: block; overflow: hidden; }
+  li:last-child { border-bottom: 0; }
+  li .name { float: left; font-size: 17px; cursor: pointer; color: #1a1a1a; max-width: 75%; }
+  li .del { float: right; color: #8a2c2c; cursor: pointer; font-size: 15px; }
+  .empty { padding: 14px 16px; color: #777; }
+  #status { margin: 12px 0; color: #555; min-height: 20px; }
+  #checks { background: #fff; border-radius: 6px; padding: 12px 16px; font-size: 14px; }
+  #checks div { padding: 3px 0; }
+  .ok { color: #1e7a32; } .bad { color: #a02020; }
+  #viewer { display: none; position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: #fff; }
+  #viewer canvas { display: block; margin: 0 auto; }
+  #bar { position: absolute; left: 0; right: 0; top: 0; background: rgba(0,0,0,.75); color: #fff; padding: 10px 12px; font-size: 16px; display: none; }
+  #bar .close { float: right; cursor: pointer; padding: 0 6px; }
+  #tapL, #tapR, #tapM { position: absolute; top: 0; bottom: 0; }
+  #tapL { left: 0; width: 33%; } #tapM { left: 33%; width: 34%; } #tapR { right: 0; width: 33%; }
+</style>
+</head>
+<body>
+<header><h1>Partituren · test</h1></header>
+<main>
+  <p>Voeg een of meer PDF's toe. Ze worden in deze browser bewaard, zodat ze ook zonder internet openen.</p>
+  <span class="btn">PDF toevoegen<input type="file" id="file" accept="application/pdf,.pdf" multiple></span>
+  <div id="status"></div>
+  <ul id="list"><li class="empty">Nog geen partituren.</li></ul>
+  <h3>Controle van dit toestel</h3>
+  <div id="checks"></div>
+</main>
+
+<div id="viewer">
+  <canvas id="canvas"></canvas>
+  <div id="tapL"></div><div id="tapM"></div><div id="tapR"></div>
+  <div id="bar"><span class="close" id="close">Sluiten ✕</span><span id="info"></span></div>
+</div>
+
+<script src="lib/pdf.min.js"></script>
+<script>
+(function () {
+  'use strict';
+  var pdfjsLib = window['pdfjs-dist/build/pdf'];
+  if (pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var db = null;
+
+  function setStatus(t) { $('status').textContent = t || ''; }
+
+  // ---------- Device checks ----------
+  function check(label, ok, extra) {
+    var d = document.createElement('div');
+    d.className = ok ? 'ok' : 'bad';
+    d.textContent = (ok ? '✓ ' : '✗ ') + label + (extra ? ' (' + extra + ')' : '');
+    $('checks').appendChild(d);
+  }
+  function runChecks() {
+    var ua = navigator.userAgent;
+    var m = ua.match(/OS (\d+)_(\d+)/);
+    var d = document.createElement('div');
+    d.textContent = 'Browser: ' + (m ? 'iOS ' + m[1] + '.' + m[2] : ua);
+    $('checks').appendChild(d);
+    check('PDF-lezer geladen', !!pdfjsLib);
+    check('Opslag (IndexedDB)', !!window.indexedDB);
+    check('Offline cache', !!window.applicationCache || 'serviceWorker' in navigator,
+      window.applicationCache ? 'AppCache' : ('serviceWorker' in navigator ? 'service worker' : 'niet beschikbaar'));
+    check('Online', navigator.onLine, navigator.onLine ? 'verbonden' : 'offline, maar werkt toch');
+  }
+
+  // ---------- Storage (IndexedDB) ----------
+  function openDb(cb) {
+    if (!window.indexedDB) { cb(new Error('Geen IndexedDB')); return; }
+    var req = indexedDB.open('partituren', 1);
+    req.onupgradeneeded = function (e) {
+      var d = e.target.result;
+      if (!d.objectStoreNames.contains('scores')) d.createObjectStore('scores', { keyPath: 'id', autoIncrement: true });
+    };
+    req.onsuccess = function (e) { db = e.target.result; cb(null); };
+    req.onerror = function () { cb(req.error || new Error('Kan opslag niet openen')); };
+  }
+  function store(mode) { return db.transaction('scores', mode).objectStore('scores'); }
+
+  function listScores(cb) {
+    var out = [];
+    var req = store('readonly').openCursor();
+    req.onsuccess = function (e) {
+      var c = e.target.result;
+      if (c) { out.push({ id: c.value.id, name: c.value.name, size: c.value.size }); c['continue'](); }
+      else cb(out);
+    };
+  }
+
+  function addFile(file, cb) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var name = file.name.replace(/\.pdf$/i, '');
+      // Store as ArrayBuffer: older iOS versions handle this more reliably than Blobs.
+      var req = store('readwrite').add({ name: name, data: reader.result, size: file.size, added: Date.now() });
+      req.onsuccess = function () { cb(null); };
+      req.onerror = function () { cb(req.error || new Error('Opslaan mislukt')); };
+    };
+    reader.onerror = function () { cb(reader.error); };
+    reader.readAsArrayBuffer(file);
+  }
+
+  function render() {
+    listScores(function (items) {
+      items.sort(function (a, b) { return a.name.localeCompare(b.name, 'nl', { sensitivity: 'base', numeric: true }); });
+      var ul = $('list');
+      ul.innerHTML = '';
+      if (!items.length) { ul.innerHTML = '<li class="empty">Nog geen partituren.</li>'; return; }
+      items.forEach(function (it) {
+        var li = document.createElement('li');
+        var n = document.createElement('span'); n.className = 'name'; n.textContent = it.name;
+        n.onclick = function () { openScore(it.id); };
+        var x = document.createElement('span'); x.className = 'del'; x.textContent = 'Verwijder';
+        x.onclick = function () {
+          if (!window.confirm('"' + it.name + '" verwijderen?')) return;
+          store('readwrite')['delete'](it.id).onsuccess = render;
+        };
+        li.appendChild(n); li.appendChild(x); ul.appendChild(li);
+      });
+    });
+  }
+
+  $('file').onchange = function () {
+    var files = Array.prototype.slice.call(this.files || []);
+    var input = this, done = 0, failed = 0;
+    if (!files.length) return;
+    setStatus('Bezig met toevoegen…');
+    (function next() {
+      if (!files.length) {
+        setStatus(done + ' toegevoegd' + (failed ? ', ' + failed + ' mislukt' : '') + '.');
+        input.value = ''; render(); return;
+      }
+      addFile(files.shift(), function (err) { if (err) failed++; else done++; next(); });
+    })();
+  };
+
+  // ---------- Viewer ----------
+  var doc = null, page = 1, rendering = false, pending = null, currentName = '';
+
+  function openScore(id) {
+    var req = store('readonly').get(id);
+    req.onsuccess = function () {
+      var rec = req.result;
+      if (!rec) return;
+      currentName = rec.name;
+      setStatus('Openen…');
+      pdfjsLib.getDocument({ data: new Uint8Array(rec.data) }).promise.then(function (d) {
+        doc = d; page = 1; setStatus('');
+        $('viewer').style.display = 'block';
+        $('bar').style.display = 'none';
+        draw(page);
+      }, function (e) { setStatus('Kan PDF niet openen: ' + e.message); });
+    };
+  }
+
+  function draw(n) {
+    if (rendering) { pending = n; return; }
+    rendering = true;
+    doc.getPage(n).then(function (p) {
+      var w = window.innerWidth, h = window.innerHeight;
+      var base = p.getViewport({ scale: 1 });
+      var scale = Math.min(w / base.width, h / base.height);
+      // Cap pixel ratio at 2 to protect memory on older iPads.
+      var ratio = Math.min(window.devicePixelRatio || 1, 2);
+      var vp = p.getViewport({ scale: scale * ratio });
+      var c = $('canvas');
+      c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+      c.style.width = Math.floor(vp.width / ratio) + 'px';
+      c.style.height = Math.floor(vp.height / ratio) + 'px';
+      c.style.marginTop = Math.max(0, Math.floor((h - vp.height / ratio) / 2)) + 'px';
+      $('info').textContent = currentName + ' · ' + n + ' / ' + doc.numPages;
+      return p.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+    }).then(function () {
+      rendering = false;
+      if (pending !== null) { var q = pending; pending = null; draw(q); }
+    }, function () { rendering = false; });
+  }
+
+  function go(delta) {
+    if (!doc) return;
+    var n = page + delta;
+    if (n < 1 || n > doc.numPages) return;
+    page = n; draw(page);
+  }
+
+  $('tapL').onclick = function () { go(-1); };
+  $('tapR').onclick = function () { go(1); };
+  $('tapM').onclick = function () { var b = $('bar'); b.style.display = b.style.display === 'block' ? 'none' : 'block'; };
+  $('close').onclick = function (e) {
+    e.stopPropagation();
+    $('viewer').style.display = 'none';
+    if (doc) { doc.destroy(); doc = null; }
+    var c = $('canvas'); c.width = c.height = 0;
+  };
+
+  // Swipe to turn pages
+  var sx = null;
+  $('viewer').addEventListener('touchstart', function (e) { sx = e.touches[0].clientX; }, false);
+  $('viewer').addEventListener('touchend', function (e) {
+    if (sx === null) return;
+    var dx = e.changedTouches[0].clientX - sx; sx = null;
+    if (Math.abs(dx) > 60) { e.preventDefault(); go(dx < 0 ? 1 : -1); }
+  }, false);
+  // Keyboard / Bluetooth page-turn pedals (usually send arrow keys)
+  document.addEventListener('keydown', function (e) {
+    if (!doc) return;
+    if (e.keyCode === 39 || e.keyCode === 40 || e.keyCode === 34 || e.keyCode === 32) go(1);
+    if (e.keyCode === 37 || e.keyCode === 38 || e.keyCode === 33) go(-1);
+  });
+  window.addEventListener('resize', function () { if (doc) draw(page); });
+
+  // AppCache: pick up new versions automatically
+  if (window.applicationCache) {
+    window.applicationCache.addEventListener('updateready', function () { window.location.reload(); });
+  }
+
+  runChecks();
+  openDb(function (err) {
+    if (err) { setStatus('Opslag werkt niet: ' + err.message); return; }
+    render();
+  });
+})();
+</script>
+</body>
+</html>
